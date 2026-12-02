@@ -1,0 +1,51 @@
+name: Module CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    uses: xrobot-org/XRobot/.github/workflows/module-ci.yml@v1
+    with:
+      template-args: '[]'
+  host-test:
+    runs-on: ubuntu-latest
+    container: ghcr.io/xrobot-org/docker-image-linux:main
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone LibXR dev for integration tests
+        uses: actions/checkout@v4
+        with:
+          repository: xrobot-org/libxr
+          ref: dev
+          path: _ci_libxr
+          fetch-depth: 1
+      - name: Build and run TiltFilter & TiltAHRS tests (O2 + ASan/UBSan)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. test/tilt_filter_test.cpp -o tilt_filter_o2
+          ./tilt_filter_o2
+          g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -I. test/tilt_filter_test.cpp -o tilt_filter_asan
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./tilt_filter_asan
+
+          mkdir -p _ci_probe
+          cat > _ci_probe/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(tiltahrs_host_test LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../_ci_libxr libxr_build)
+          include(${CMAKE_CURRENT_LIST_DIR}/../CMakeLists.txt)
+          add_executable(tilt_ahrs_test ${CMAKE_CURRENT_LIST_DIR}/../test/tilt_ahrs_test.cpp)
+          target_link_libraries(tilt_ahrs_test PRIVATE xr)
+          target_compile_options(tilt_ahrs_test PRIVATE -Wall -Wextra -Werror)
+          EOF
+
+          cmake -S _ci_probe -B _ci_b -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLIBXR_DEBUG_BUILD=ON
+          cmake --build _ci_b -j
+          ./_ci_b/tilt_ahrs_test
+
+          cmake -S _ci_probe -B _ci_b_asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLIBXR_DEBUG_BUILD=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build _ci_b_asan -j
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./_ci_b_asan/tilt_ahrs_test
